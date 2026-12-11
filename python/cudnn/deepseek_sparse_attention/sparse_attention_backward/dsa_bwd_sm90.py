@@ -469,6 +469,8 @@ class _FlashAttentionDSABackwardPreprocessSm90:
 class _FlashAttentionDSABackwardDSinkSm90:
     """Deterministic fixed-order dSink reduction for Hopper DSA backward."""
 
+    num_threads = 1024
+
     @cute.jit
     def __call__(
         self,
@@ -478,10 +480,11 @@ class _FlashAttentionDSABackwardDSinkSm90:
         mdSink: cute.Tensor,
         stream: cuda.CUstream,
     ):
-        """Launch one fixed-order warp reduction per batch and query head."""
+        """Launch one fixed-order block reduction per batch and query head."""
         self.kernel(mdPsum, mLSE, mAttnSink, mdSink).launch(
             grid=[mLSE.shape[2], mLSE.shape[0], 1],
-            block=[32, 1, 1],
+            block=[self.num_threads, 1, 1],
+            smem=4 * (self.num_threads // 32),
             stream=stream,
         )
 
@@ -493,13 +496,15 @@ class _FlashAttentionDSABackwardDSinkSm90:
         mAttnSink: cute.Tensor,
         mdSink: cute.Tensor,
     ):
-        """Accumulate each lane's strided queries and reduce them in lane order."""
+        """Accumulate each thread's strided queries, then reduce lanes and warps in a fixed tree order."""
         head_idx, batch_idx, _ = cute.arch.block_idx()
         tidx, _, _ = cute.arch.thread_idx()
+        smem = SmemAllocator()
+        warp_sums = smem.allocate_tensor(Float32, cute.make_layout((self.num_threads // 32,)), byte_alignment=16)
         LOG2_E = math.log2(math.e)
         sink_log2 = mAttnSink[head_idx] * LOG2_E
         acc = Float32(0.0)
-        for q_idx in cutlass.range(tidx, mLSE.shape[1], 32):
+        for q_idx in cutlass.range(tidx, mLSE.shape[1], self.num_threads):
             lse_row = mLSE[batch_idx, q_idx, head_idx]
             p_sink = Float32(0.0)
             if lse_row != Float32.inf:
@@ -509,8 +514,13 @@ class _FlashAttentionDSABackwardDSinkSm90:
                     p_sink = Float32(0.5)
             acc += -p_sink * mdPsum[batch_idx, q_idx, head_idx]
         acc = warp_reduce(acc, operator.add)
-        if tidx == 0:
-            mdSink[head_idx] = acc
+        if cute.arch.lane_idx() == 0:
+            warp_sums[tidx // 32] = acc
+        cute.arch.sync_threads()
+        if tidx < 32:
+            acc = warp_reduce(warp_sums[tidx], operator.add)
+            if tidx == 0:
+                mdSink[head_idx] = acc
 
     kernel.set_name_prefix("cudnn", remove_cutlass_symbol=True)
 

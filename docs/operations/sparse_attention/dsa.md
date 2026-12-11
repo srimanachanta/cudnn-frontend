@@ -419,8 +419,9 @@ that every writer a CTA can wait for is resident; same-stream phase order
 carries completed tickets across launches. The selected phase count is compiled
 into the plan and is not queried during execution or CUDA Graph replay.
 Head tiles and later waves remain stream ordered, and
-the postprocess kernel combines the four planes in fixed order. One warp per
-head computes `d_sink` with a fixed strided-lane/tree reduction order.
+the postprocess kernel combines the four planes in fixed order. One
+1024-thread CTA per head computes `d_sink` with a fixed strided-thread/tree
+reduction order.
 Duplicate valid top-k indices within one query row remain outside this
 deterministic contract.
 
